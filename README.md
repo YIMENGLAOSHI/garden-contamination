@@ -2,8 +2,8 @@
 
 
 > [!NOTE]
-> **📌 仓库状态** · 🟢 活跃 · `Python` · 最近推送 2026-12-10 · 31 次提交 · **千界花园 K2 系**
-> 🏠 [账户主页](https://github.com/yimeng2026) ｜ 🗂 [全目录 garden-index](https://github.com/yimeng2026/garden-index) ｜ 📜 [运营登记 garden-registry](https://github.com/yimeng2026/garden-registry)
+> **📌 仓库状态** · 🟢 活跃 · `Python` · 最近推送 2026-12-25 · 提交历史见 [commits](https://github.com/YIMENGLAOSHI/garden-contamination/commits/main) · **千界花园 K2 系**
+> 🏠 [账户主页](https://github.com/YIMENGLAOSHI) ｜ 🗂 [全目录 garden-index](https://github.com/YIMENGLAOSHI/garden-index) ｜ 📜 [运营登记 garden-registry](https://github.com/YIMENGLAOSHI/garden-registry)
 
 LLM 评测集与可能构成训练数据的语料之间的 13-gram 词级重叠检查；命中 ⇒ 评测主张判未通过（字面污染层面）。
 
@@ -46,7 +46,7 @@ python3 tools/contamination.py --eval tools/_eval.jsonl --corpus tools/_corpus.j
 
 | 项目 | 关系 |
 |---|---|
-| [garden-leakcheck](https://github.com/yimeng2026/garden-leakcheck) | 泄露检查同族 |
-| [garden-benchmark](https://github.com/yimeng2026/garden-benchmark) | 评测集来源 |
+| [garden-leakcheck](https://github.com/YIMENGLAOSHI/garden-leakcheck) | 泄露检查同族 |
+| [garden-benchmark](https://github.com/YIMENGLAOSHI/garden-benchmark) | 评测集来源 |
 
-**完整目录**：[garden-index](https://github.com/yimeng2026/garden-index)
+**完整目录**：[garden-index](https://github.com/YIMENGLAOSHI/garden-index)
