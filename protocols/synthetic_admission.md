@@ -1,6 +1,6 @@
 # DATA-003 合成数据准入
 
-**状态**：已启用　**协议 ID**：`DATA-003`　**写入**：2026-12-26
+**状态**：已启用　**协议 ID**：`DATA-003`　**版本**：v0.5.0（2026-12-28，隐私字段落地；v0.4.0 为 2026-12-26 初版）
 **关系**：本协议是 `docs/数据纪律.md` 在"合成数据"分支上的补全。现有文档管"污染怎么查"，本协议管"合成数据能不能进"。
 
 ## 1 默认假设
@@ -27,6 +27,24 @@
 | 隐私 privacy | 能否反推到真实个体 | 成员推断攻击成功率，需报攻击强度 |
 | 任务增益 task gain | 边际收益是否可重复 | 多次训练 / 多种子 / 多时间窗 |
 
+### 2.1 隐私项的两级承诺（v0.5.0）
+
+隐私不是一个字段能说清的事。"单条真实记录不可被反推"与"整体分布相似"是两种不同的承诺，前者强得多。v0.4.x 用一个自由文本字段 `validation_privacy` 同时承载这两层，结果是可以只写"做了隐私验证"就通过。v0.5.0 拆开：
+
+- `sample_level_privacy` 必填，取值 `sample_level` / `distribution_level` / `not_claimed`。
+- 取 `sample_level` 时，`validation_privacy_attack_strength` 必须含数字与攻击指标（AUC / accuracy / advantage / 成功率 / 距离 / 置信区间等），"目测通过"这类表述不算。
+- `validation_privacy` 写 `unknown` / `none` / `无` / `未验证` / `未测` 一律 rejected——那不是验证结果，是没验证。
+
+### 2.2 差分隐私预算（v0.5.0）
+
+声称差分隐私就必须给预算，否则声明无法检验：
+
+- `validation_privacy` 出现差分隐私声明（`差分隐私` / `differential privacy` / `DP` / `epsilon` / `ε` / `隐私预算`）→ `dp_epsilon` 必填且 > 0，否则 rejected。
+- `dp_epsilon` > 8 → warning。
+- 未声称差分隐私却填 `dp_epsilon` → warning（口径混乱）。
+
+`dp_epsilon` 为条件必填而非全局必填：没有采用差分隐私的数据集不应被逼填一个假数字。这与 v0.4.x `deferred=["dp_epsilon","sample_level_privacy"]` 的核对结论一致——既有 25 个必填字段中没有任何 DP 参数，`validation_privacy` 也只是非空判定，因此这两个字段不是重复字段，而是缺失判定。
+
 ## 3 消融方案（必须预登记）
 
 1. 固定真实训练集
@@ -47,20 +65,32 @@
 
 ## 6 硬规则
 
-- 六字段（`purpose_gap` `manifest` `validation` `ratio_and_scope` `ablation` `owner`）任一缺失 → `admission: rejected`
+- 二十五字段（`purpose_gap` `gap_type` `manifest_*` `validation_*` `ratio_*` `ablation_*` `owner_*`）任一缺失或占位 → `admission: rejected`
 - `ablation.repeatable` 非 `true` → 不得提高占比
 - `privacy` 缺攻击强度声明 → `admission: rejected`
-- 任一 `validation` 项为占位文本 → 视为缺失
+- 任一 `validation` 项为占位文本（含 `待填` `未知` `暂无`）→ 视为缺失
+- （v0.5.0）`validation_privacy` 为否定或未知表述 → `rejected`
+- （v0.5.0）`sample_level_privacy` 缺失或不在枚举内 → `rejected`
+- （v0.5.0）`sample_level_privacy=sample_level` 但攻击强度无量化指标 → `rejected`
+- （v0.5.0）声称差分隐私但 `dp_epsilon` 缺失 / 非数值 / ≤0 → `rejected`
+- `admission` 字段为填表人自述，与机器判定不一致时以机器判定为准并给 warning
 
 ## 7 用法
 
 ```bash
 python tools/admission_check.py --input templates/合成数据准入表.md --json
+python tools/admission_check.py --self-test
 ```
 
 模板同时是人类填写表与机器校验源：以 `key: value` 行解析，缺失项直接判 rejected。
+退出码：`0` accepted，`2` rejected，`3` 用法错误或自检失败。
+
+### 7.1 向后兼容
+
+v0.5.0 对隐私判定**有意不向后兼容**：v0.4.x 下能通过的"`validation_privacy=unknown`"现在会 rejected。需要按旧口径复核历史表时用 `--no-privacy-v2`，该开关只回退隐私四项判定，其余规则不变。
 
 ## 8 已知缺口
 
-- 隐私一项缺统一指标口径（成员推断攻击成功率 vs 到最近真实样本距离），本协议只强制声明攻击强度，不指定唯一指标。
-- 五类验证的样本量要求未定，小样本下结论不稳定。
+- 隐私定量指标仍不唯一：成员推断 AUC、到最近真实样本距离、攻击成功率三者不可互换，本协议只强制"给出量化指标与攻击强度"，不指定唯一指标。选唯一指标需要跨数据集基准，目前没有。
+- 五类验证的样本量要求未定，小样本下结论不稳定（本轮未解决：无真实准入表样本可用于标定 n 的阈值）。
+- `dp_epsilon` 与 `validation_privacy` 文本联动靠关键词匹配，存在表述识别不全的可能（如用"ε-差分"以外的新写法）。已知误判方向是漏识别而非误识别，代价是少要一个字段而非多要。
