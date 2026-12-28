@@ -1,6 +1,6 @@
 # DATA-003 合成数据准入
 
-**状态**：已启用　**协议 ID**：`DATA-003`　**版本**：v0.5.0（2026-12-28，隐私字段落地；v0.4.0 为 2026-12-26 初版）
+**状态**：已启用　**协议 ID**：`DATA-003`　**版本**：v0.6.0（2026-12-28，隐私工作点与距离指标落地；v0.5.0 同日为分级+DP 预算，v0.4.0 为 2026-12-26 初版）
 **关系**：本协议是 `docs/数据纪律.md` 在"合成数据"分支上的补全。现有文档管"污染怎么查"，本协议管"合成数据能不能进"。
 
 ## 1 默认假设
@@ -35,15 +35,47 @@
 - 取 `sample_level` 时，`validation_privacy_attack_strength` 必须含数字与攻击指标（AUC / accuracy / advantage / 成功率 / 距离 / 置信区间等），"目测通过"这类表述不算。
 - `validation_privacy` 写 `unknown` / `none` / `无` / `未验证` / `未测` 一律 rejected——那不是验证结果，是没验证。
 
-### 2.2 差分隐私预算（v0.5.0）
+### 2.2 攻击工作点（v0.6.0）
 
-声称差分隐私就必须给预算，否则声明无法检验：
+**只报 AUC 不算隐私证据。** AUC 度量的是全阈值区间的排序能力，而隐私风险发生在低假阳性那一端。实测反例：某成员推断审计中，影子标准化密度取得 **AUC 0.967**，但在秩校准 1% 目标处灵敏度只有 **0.480**（实际 FPR 1.04%）——同一个攻击器，整体判别力很高，真按 1% 误报去用却近乎失效。单看 AUC 会得出相反结论。
 
-- `validation_privacy` 出现差分隐私声明（`差分隐私` / `differential privacy` / `DP` / `epsilon` / `ε` / `隐私预算`）→ `dp_epsilon` 必填且 > 0，否则 rejected。
+因此必须报工作点：
+
+| 字段 | 含义 |
+|---|---|
+| `privacy_attack_fpr_target` | 声明使用的假阳性率目标，`1%` 或 `0.01` |
+| `privacy_attack_tpr` | 该阈值处实际达到的灵敏度 |
+| `privacy_nonmember_independent` | 非成员集是否独立于训练集 |
+
+规则：
+
+- 出现 AUC 但缺工作点 → `sample_level` rejected；`distribution_level` warning。
+- 工作点两个字段只给一个 → rejected。
+- `sample_level` 且非成员集不独立 → rejected。非独立非成员集上的 FPR 会系统性高估隐私水平，这个数字不可比。
+
+### 2.3 距离指标（v0.6.0）
+
+`privacy_distance_metric` 取值 `dcr` / `privet` / `z_u` / `none`。
+
+- **`dcr` 不能单独使用**：到最近真实记录的距离无法准确捕捉部分生成机制的泄漏（SMOTE 隐私分析，ICLR 2026 明确指出 DCR 失效）。报 DCR 必须配 2.2 的工作点，否则 `sample_level` rejected。
+- **`privet`**：基于极值理论建模最近邻距离分布（Weibull / Gumbel），识别异常贴近训练集的合成点，是样本级隐私分。代价是依赖 NN 距离服从极值分布的假设。
+- **`z_u`**：模型级记忆化，比较「生成样本→训练集最近邻距离分布」与「留出测试样本→训练集最近邻距离分布」（Mann-Whitney U）。它判的是模型整体是否比测试集更贴近训练集，不是某几条样本可疑。
+- `sample_level` 下调 `none` → rejected：样本级承诺却没有样本级证据。
+
+三个指标回答的不是同一个问题：`privet` 找个别被背下的点，`z_u` 判模型整体偏移，`dcr` 只是距离本身。报哪个必须写清。
+
+### 2.4 差分隐私预算（v0.5.0 / v0.6.0 扩）
+
+声称差分隐私就必须给完整预算，否则声明不可检验：
+
+- `validation_privacy` 出现差分隐私声明（`差分隐私` / `differential privacy` / `DP` / `epsilon` / `ε` / `隐私预算`）→ `dp_epsilon` **与** `dp_delta` 都必须填。
+- `dp_epsilon` > 0；`dp_delta` 满足 0 < δ < 1。只报 ε 不报 δ 的 (ε,δ)-DP 声明是一半的声明，rejected。
 - `dp_epsilon` > 8 → warning。
-- 未声称差分隐私却填 `dp_epsilon` → warning（口径混乱）。
+- 未声称差分隐私却填了这两个字段 → warning（口径混乱）。
 
-`dp_epsilon` 为条件必填而非全局必填：没有采用差分隐私的数据集不应被逼填一个假数字。这与 v0.4.x `deferred=["dp_epsilon","sample_level_privacy"]` 的核对结论一致——既有 25 个必填字段中没有任何 DP 参数，`validation_privacy` 也只是非空判定，因此这两个字段不是重复字段，而是缺失判定。
+DP 参数不是免检金牌：它需要经验验证。(ε,δ) 应配成员推断 AUC 与样本级距离分（如 `privet`）一起报，用后者验证前者在实测数据上是否成立。
+
+`dp_epsilon` 为条件必填而非全局必填：没有采用差分隐私的数据集不应被逼填一个假数字。既有 25 个必填字段中没有任何 DP 参数，`validation_privacy` 也只是非空判定，因此 `dp_epsilon` / `sample_level_privacy` 不是重复字段，而是缺失判定。
 
 ## 3 消融方案（必须预登记）
 
@@ -73,6 +105,12 @@
 - （v0.5.0）`sample_level_privacy` 缺失或不在枚举内 → `rejected`
 - （v0.5.0）`sample_level_privacy=sample_level` 但攻击强度无量化指标 → `rejected`
 - （v0.5.0）声称差分隐私但 `dp_epsilon` 缺失 / 非数值 / ≤0 → `rejected`
+- （v0.6.0）声称差分隐私但 `dp_delta` 缺失或不在 (0,1) → `rejected`
+- （v0.6.0）报 AUC 而无工作点（`sample_level` 下）→ `rejected`，`distribution_level` 下 warning
+- （v0.6.0）工作点两个字段只给一个，或取值不落在 (0,1] → `rejected`
+- （v0.6.0）`sample_level` 且 `privacy_nonmember_independent` 非 `true` → `rejected`
+- （v0.6.0）`sample_level` 缺 `privacy_distance_metric` 或填 `none` → `rejected`
+- （v0.6.0）`privacy_distance_metric=dcr` 且无工作点 → `sample_level` rejected / 其余 warning
 - `admission` 字段为填表人自述，与机器判定不一致时以机器判定为准并给 warning
 
 ## 7 用法
@@ -91,6 +129,8 @@ v0.5.0 对隐私判定**有意不向后兼容**：v0.4.x 下能通过的"`valida
 
 ## 8 已知缺口
 
-- 隐私定量指标仍不唯一：成员推断 AUC、到最近真实样本距离、攻击成功率三者不可互换，本协议只强制"给出量化指标与攻击强度"，不指定唯一指标。选唯一指标需要跨数据集基准，目前没有。
+- 隐私定量指标仍不唯一，但**已从"随便报一个"收紧为"必须报工作点"**：AUC 单报不再成立，`sample_level` 必须有工作点、距离指标与独立非成员集。仍未指定唯一指标——选唯一指标需要跨数据集基准，目前没有，所以协议要求的是组合而非替代。
+- `sample_level` 的 TPR 阈值尚无最低要求。实测反例只证明"高 AUC 可能配低 TPR"，不证明 TPR 低于多少就该拒绝；这个线需要真实准入案例标定，不虚构。
 - 五类验证的样本量要求未定，小样本下结论不稳定（本轮未解决：无真实准入表样本可用于标定 n 的阈值）。
-- `dp_epsilon` 与 `validation_privacy` 文本联动靠关键词匹配，存在表述识别不全的可能（如用"ε-差分"以外的新写法）。已知误判方向是漏识别而非误识别，代价是少要一个字段而非多要。
+- DP 声明与 `validation_privacy` 文本的联动靠关键词匹配，存在表述识别不全的可能。已知误判方向是漏识别而非误识别，代价是少要一个字段而非多要。风险仍在：未识别出 DP 声明时 `dp_delta` 不会被要求。
+- 距离指标只校验"报了哪一种"，不校验数值合理性（如 `privet` 分数阈值、`z_u` 的 p 值）。判据需要先有真实分布的标定数据，目前没有。
