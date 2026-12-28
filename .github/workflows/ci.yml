@@ -9,6 +9,8 @@ jobs:
         with: {python-version: '3.11'}
       - name: contamination selftest
         run: python tools/selftest.py
+      - name: admission checker selftest (DATA-003)
+        run: python tools/admission_check.py --self-test
       - run: python -m compileall -q .
       - name: structure
         run: |
