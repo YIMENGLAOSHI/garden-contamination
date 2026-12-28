@@ -30,7 +30,7 @@ import json
 import re
 import sys
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 REQUIRED = [
     "purpose_gap", "gap_type",
@@ -72,6 +72,20 @@ ATTACK_METRIC = re.compile(
     re.IGNORECASE,
 )
 
+# --- v0.6.0 operating point + distance metric ------------------------------
+# Every one of these is a mechanism taken from published practice, not a taste:
+#  - AUC alone misleads: SynPAR reports AUC 0.967 yet only 0.480 sensitivity at a
+#    1% rank-calibrated target (measured FPR 1.04%). Discrimination and low-FPR
+#    sensitivity must be read together.
+#  - DCR alone misses leakage: SMOTE privacy analysis (ICLR 2026) shows
+#    distance-to-closest-record fails to capture its privacy risk.
+#  - Model-level memorisation is defined by comparing the NN-distance
+#    distribution of generated samples against that of held-out test samples
+#    (Mann-Whitney U / Z_U), not by "some generated rows look close".
+AUC_ONLY = re.compile(r"\bauc\b|\broc\s*auc\b|曲线下面积", re.IGNORECASE)
+
+PRIVACY_DISTANCE_METRICS = {"dcr", "privet", "z_u", "none"}
+
 NUM = re.compile(r"\d")
 
 
@@ -94,6 +108,23 @@ def _as_float(v):
         return float(str(v).strip())
     except (TypeError, ValueError):
         return None
+
+
+def _as_fraction(v):
+    """Parse '0.01' / '1%' / '1' into a fraction in (0,1]; None if not usable."""
+    s = ("" if v is None else str(v)).strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("%"):
+            x = float(s[:-1].strip()) / 100.0
+        else:
+            x = float(s)
+            if x > 1:
+                x = x / 100.0
+    except ValueError:
+        return None
+    return x if 0 < x <= 1 else None
 
 
 def eval_privacy(kv):
@@ -120,8 +151,9 @@ def eval_privacy(kv):
             % (lvl_raw, "/".join(sorted(PRIVACY_LEVELS)))
         )
 
+    atk = (kv.get("validation_privacy_attack_strength") or "").strip()
+
     if lvl == "sample_level":
-        atk = (kv.get("validation_privacy_attack_strength") or "").strip()
         if is_blank(atk):
             blockers.append("sample_level claim requires validation_privacy_attack_strength")
         elif not (NUM.search(atk) and ATTACK_METRIC.search(atk)):
@@ -129,6 +161,70 @@ def eval_privacy(kv):
                 "sample_level claim needs a quantitative attack metric "
                 "(number + auc/accuracy/advantage/...), got %r" % atk
             )
+
+    # --- v0.6.0 operating point: discrimination alone is not evidence ------
+    fpr_raw = kv.get("privacy_attack_fpr_target")
+    tpr_raw = kv.get("privacy_attack_tpr")
+    fpr = _as_fraction(fpr_raw)
+    tpr = _as_fraction(tpr_raw)
+    auc_only = bool(AUC_ONLY.search(p_raw) or AUC_ONLY.search(atk))
+    has_point = fpr is not None and tpr is not None
+
+    if auc_only and not has_point:
+        msg = ("AUC given without an operating point: add privacy_attack_fpr_target and "
+               "privacy_attack_tpr (AUC 0.967 coexists with 0.480 TPR at 1%% FPR)")
+        if lvl == "sample_level":
+            blockers.append(msg)
+        else:
+            warnings.append(msg)
+
+    if not is_blank(fpr_raw) and fpr is None:
+        blockers.append("privacy_attack_fpr_target=%r not a fraction in (0,1]" % fpr_raw)
+    if not is_blank(tpr_raw) and tpr is None:
+        blockers.append("privacy_attack_tpr=%r not a fraction in (0,1]" % tpr_raw)
+    if fpr is not None and tpr is None and is_blank(tpr_raw):
+        blockers.append("privacy_attack_fpr_target given without privacy_attack_tpr")
+    if tpr is not None and fpr is None and is_blank(fpr_raw):
+        blockers.append("privacy_attack_tpr given without privacy_attack_fpr_target")
+
+    # FPR is only interpretable on an independent non-member set
+    nmi = (kv.get("privacy_nonmember_independent") or "").strip().lower()
+    if nmi not in ("true", "false"):
+        warnings.append(
+            "privacy_nonmember_independent not set to true/false: FPR measured on "
+            "non-independent non-members is not comparable"
+        )
+        nmi = "false"
+    if nmi == "false" and lvl == "sample_level":
+        blockers.append(
+            "sample_level claim requires privacy_nonmember_independent=true "
+            "(FPR on non-independent non-members overstates privacy)"
+        )
+
+    # --- v0.6.0 distance metric -------------------------------------------
+    dm_raw = kv.get("privacy_distance_metric")
+    dm = (dm_raw or "").strip().lower()
+    if is_blank(dm_raw):
+        if lvl == "sample_level":
+            blockers.append(
+                "sample_level claim requires privacy_distance_metric (dcr|privet|z_u)"
+            )
+    elif dm not in PRIVACY_DISTANCE_METRICS:
+        blockers.append(
+            "privacy_distance_metric=%r not in enum %s"
+            % (dm_raw, "/".join(sorted(PRIVACY_DISTANCE_METRICS)))
+        )
+    elif dm == "dcr" and not has_point:
+        msg = ("DCR alone cannot capture privacy leakage (SMOTE analysis, ICLR 2026): "
+               "pair it with an attack operating point")
+        if lvl == "sample_level":
+            blockers.append(msg)
+        else:
+            warnings.append(msg)
+    elif dm == "none" and lvl == "sample_level":
+        blockers.append(
+            "sample_level claim with privacy_distance_metric=none carries no sample-level evidence"
+        )
 
     dp_claimed = bool(DP_CLAIM.search(p_raw))
     eps_raw = kv.get("dp_epsilon")
@@ -145,6 +241,14 @@ def eval_privacy(kv):
             blockers.append("dp_epsilon=%r must be > 0" % eps_raw)
         elif eps > 8:
             warnings.append("dp_epsilon=%s > 8 is a weak guarantee" % eps_raw)
+
+        # an (epsilon, delta) guarantee needs both halves
+        d_raw = kv.get("dp_delta")
+        d = _as_float(d_raw) if not is_blank(d_raw) else None
+        if is_blank(d_raw):
+            blockers.append("differential-privacy claimed but dp_delta missing: report (epsilon, delta)")
+        elif d is None or d <= 0 or d >= 1:
+            blockers.append("dp_delta=%r must satisfy 0 < delta < 1" % d_raw)
     elif eps is not None:
         warnings.append(
             "dp_epsilon=%s set but no differential-privacy claim in validation_privacy"
@@ -249,6 +353,10 @@ def _base_kv():
         "owner_admit": "数据产品 G",
         "owner_rollback": "数据产品 G",
         "sample_level_privacy": "distribution_level",
+        "privacy_attack_fpr_target": "1%",
+        "privacy_attack_tpr": "0.48",
+        "privacy_nonmember_independent": "true",
+        "privacy_distance_metric": "privet",
     }
     return kv
 
@@ -338,40 +446,113 @@ def self_test():
     v, b, w = evaluate(kv)
     check("sample_level with metric accepted", v == "accepted")
 
-    # 12 DP claim requires epsilon
-    kv = _base_kv()
-    kv["validation_privacy"] = "采用差分隐私生成，成员推断 AUC=0.50"
+    # 12 DP claim requires (epsilon, delta)
+    dp_text = "采用差分隐私生成，成员推断 AUC=0.50"
+    kv = _base_kv(); kv["validation_privacy"] = dp_text
     v, b, w = evaluate(kv)
     check("DP claimed without dp_epsilon -> rejected", v == "rejected")
 
-    kv = _base_kv()
-    kv["validation_privacy"] = "采用差分隐私生成，成员推断 AUC=0.50"
-    kv["dp_epsilon"] = "2.0"
+    kv = _base_kv(); kv["validation_privacy"] = dp_text; kv["dp_epsilon"] = "2.0"
     v, b, w = evaluate(kv)
-    check("DP claimed with dp_epsilon=2.0 accepted", v == "accepted")
+    check("DP with dp_epsilon but no dp_delta -> rejected", v == "rejected")
 
-    kv = _base_kv()
-    kv["validation_privacy"] = "DP guarantee, epsilon respected"
-    kv["dp_epsilon"] = "0"
+    kv = _base_kv(); kv["validation_privacy"] = dp_text
+    kv["dp_epsilon"] = "2.0"; kv["dp_delta"] = "1e-5"
+    v, b, w = evaluate(kv)
+    check("DP with (epsilon, delta) accepted", v == "accepted")
+
+    kv = _base_kv(); kv["validation_privacy"] = "DP guarantee, epsilon respected"
+    kv["dp_epsilon"] = "0"; kv["dp_delta"] = "1e-5"
     v, b, w = evaluate(kv)
     check("dp_epsilon=0 -> rejected", v == "rejected")
 
-    kv = _base_kv()
-    kv["validation_privacy"] = "DP guarantee"
-    kv["dp_epsilon"] = "abc"
+    kv = _base_kv(); kv["validation_privacy"] = "DP guarantee"
+    kv["dp_epsilon"] = "abc"; kv["dp_delta"] = "1e-5"
     v, b, w = evaluate(kv)
     check("dp_epsilon non-numeric -> rejected", v == "rejected")
 
-    kv = _base_kv()
-    kv["validation_privacy"] = "DP guarantee"
-    kv["dp_epsilon"] = "12"
+    kv = _base_kv(); kv["validation_privacy"] = "DP guarantee"
+    kv["dp_epsilon"] = "12"; kv["dp_delta"] = "1e-5"
     v, b, w = evaluate(kv)
     check("dp_epsilon=12 -> warning weak", v == "accepted" and any("weak" in x for x in w))
+
+    kv = _base_kv(); kv["dp_epsilon"] = "1.0"; kv["dp_delta"] = "1"
+    kv["validation_privacy"] = "DP guarantee"
+    v, b, w = evaluate(kv)
+    check("dp_delta=1 -> rejected", v == "rejected")
 
     kv = _base_kv()
     kv["dp_epsilon"] = "1.0"
     v, b, w = evaluate(kv)
     check("dp_epsilon without DP claim -> warning", any("no differential-privacy claim" in x for x in w))
+
+    # 12b operating point + distance metric (v0.6.0)
+    check("_as_fraction 1%", _as_fraction("1%") == 0.01)
+    check("_as_fraction 0.01", _as_fraction("0.01") == 0.01)
+    check("_as_fraction bare 1 is 100%", _as_fraction("1") == 1.0)
+    check("_as_fraction 0 invalid", _as_fraction("0") is None)
+    check("_as_fraction 150% invalid", _as_fraction("150%") is None)
+    check("_as_fraction abc invalid", _as_fraction("abc") is None)
+
+    kv = _base_kv(); kv.pop("privacy_attack_fpr_target"); kv.pop("privacy_attack_tpr")
+    v, b, w = evaluate(kv)
+    check("AUC w/o operating point at distribution_level -> warning",
+          v == "accepted" and any("operating point" in x for x in w))
+
+    kv = _base_kv(); kv.pop("privacy_attack_fpr_target"); kv.pop("privacy_attack_tpr")
+    kv["sample_level_privacy"] = "sample_level"
+    v, b, w = evaluate(kv)
+    check("AUC w/o operating point at sample_level -> rejected",
+          v == "rejected" and any("operating point" in x for x in b))
+
+    kv = _base_kv(); kv["sample_level_privacy"] = "sample_level"
+    v, b, w = evaluate(kv)
+    check("sample_level with full evidence accepted", v == "accepted")
+
+    kv = _base_kv(); kv.pop("privacy_attack_tpr"); kv["sample_level_privacy"] = "sample_level"
+    v, b, w = evaluate(kv)
+    check("fpr without tpr -> rejected", v == "rejected")
+
+    kv = _base_kv(); kv["privacy_attack_fpr_target"] = "150%"
+    v, b, w = evaluate(kv)
+    check("fpr out of range -> rejected", v == "rejected")
+
+    kv = _base_kv(); kv.pop("privacy_nonmember_independent")
+    kv["sample_level_privacy"] = "sample_level"
+    v, b, w = evaluate(kv)
+    check("missing nonmember flag -> rejected at sample_level",
+          v == "rejected" and any("non-independent" in x for x in w))
+
+    kv = _base_kv(); kv["privacy_nonmember_independent"] = "false"
+    kv["sample_level_privacy"] = "sample_level"
+    v, b, w = evaluate(kv)
+    check("non-independent nonmembers at sample_level -> rejected", v == "rejected")
+
+    kv = _base_kv(); kv.pop("privacy_distance_metric")
+    kv["sample_level_privacy"] = "sample_level"
+    v, b, w = evaluate(kv)
+    check("sample_level w/o distance metric -> rejected", v == "rejected")
+
+    kv = _base_kv(); kv["privacy_distance_metric"] = "weird"
+    v, b, w = evaluate(kv)
+    check("bad distance metric enum -> rejected", v == "rejected")
+
+    kv = _base_kv(); kv["privacy_distance_metric"] = "dcr"
+    kv.pop("privacy_attack_fpr_target"); kv.pop("privacy_attack_tpr")
+    kv["sample_level_privacy"] = "sample_level"
+    v, b, w = evaluate(kv)
+    check("DCR alone at sample_level -> rejected",
+          v == "rejected" and any("DCR" in x for x in b))
+
+    kv = _base_kv(); kv["privacy_distance_metric"] = "dcr"
+    kv["sample_level_privacy"] = "sample_level"
+    v, b, w = evaluate(kv)
+    check("DCR paired with operating point accepted", v == "accepted")
+
+    kv = _base_kv(); kv["privacy_distance_metric"] = "none"
+    kv["sample_level_privacy"] = "sample_level"
+    v, b, w = evaluate(kv)
+    check("distance metric none at sample_level -> rejected", v == "rejected")
 
     # 12b DP keyword boundaries (regression: "steps=100" once matched "eps\b")
     check("DP regex: steps=100 not DP", not DP_CLAIM.search("steps=100"))
