@@ -48,13 +48,31 @@ say a pooled number cannot stand for a thin subgroup:
                            separately from the pooled one
 
 Pass --no-subgroup to drop these and fall back to v0.6.0.
+
+v0.7.1 (2026-12-29) -- pooled vs worst-subgroup consistency.
+Rationale: v0.7.0 required a worst-subgroup number but never checked it against
+the pooled number it is supposed to be worse than. A report could therefore say
+"worst subgroup TPR=0.40, pooled TPR=0.48" and pass: two numbers that cannot both
+describe the same metric, most often because the subgroup number came from a
+different denominator or the inequality was copied in the wrong direction. This
+is an inequality on numbers, not a threshold, so nothing has to be calibrated.
+
+  - subgroup_worst_value   : the worst subgroup's number (same metric as pooled)
+  - subgroup_overall_value : the pooled number of that same metric
+  - privacy_risk direction : worst >= pooled, else blocker
+  - utility direction      : worst <= pooled, else blocker
+  - dp_subgroup_relative_error >= dp_overall_relative_error, else blocker
+                             (noise is absolute, so relative error grows 1/count)
+
+Absent pairs only warn, because a subgroup report can be valid while the pooled
+comparison is simply not stated; the blocker is for numbers that contradict.
 """
 import argparse
 import json
 import re
 import sys
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 REQUIRED = [
     "purpose_gap", "gap_type",
@@ -157,6 +175,23 @@ def _as_fraction(v):
     except ValueError:
         return None
     return x if 0 < x <= 1 else None
+
+
+def _as_pct(v):
+    """Parse '0.52' / '52%' into a comparable number; None if not numeric.
+
+    Plain numbers are kept as written, percentages are divided by 100, so a naive
+    "52%" next to "0.52" lands on the same scale instead of comparing 52 to 0.52.
+    """
+    s = ("" if v is None else str(v)).strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("%"):
+            return float(s[:-1].strip()) / 100.0
+        return float(s)
+    except ValueError:
+        return None
 
 
 def eval_privacy(kv):
@@ -377,6 +412,56 @@ def eval_subgroup(kv, lvl, dp_claimed):
     elif not NUM.search(wc):
         blockers.append("subgroup_worst_case=%r carries no number" % wc)
 
+    # --- v0.7.1 pooled vs worst-subgroup consistency ----------------------
+    # An inequality, not a threshold: whichever way the metric runs, the pooled
+    # number and the "worst" number must sit on the correct side of each other.
+    # If they do not, the two numbers are not describing the same quantity and
+    # the report is self-contradictory regardless of how good either looks.
+    wv_raw = kv.get("subgroup_worst_value")
+    pool_raw = kv.get("subgroup_overall_value")
+    wv = _as_pct(wv_raw) if not is_blank(wv_raw) else None
+    pool = _as_pct(pool_raw) if not is_blank(pool_raw) else None
+
+    if is_blank(wv_raw) and is_blank(pool_raw):
+        warnings.append(
+            "subgroup consistency not evaluated: subgroup_worst_value and "
+            "subgroup_overall_value both absent, so the worst-subgroup number is never "
+            "checked against the pooled one"
+        )
+    elif is_blank(wv_raw):
+        warnings.append(
+            "subgroup_overall_value given without subgroup_worst_value: the pair is "
+            "incomplete, there is nothing to compare"
+        )
+    elif is_blank(pool_raw):
+        warnings.append(
+            "subgroup_worst_value given without subgroup_overall_value: cannot check "
+            "that the worst subgroup is on the conservative side of the pooled value"
+        )
+    elif wv is None:
+        warnings.append("subgroup_worst_value=%r not numeric" % wv_raw)
+    elif pool is None:
+        warnings.append("subgroup_overall_value=%r not numeric" % pool_raw)
+    elif direction in SUBGROUP_DIRECTIONS:
+        if direction == "privacy_risk" and wv < pool:
+            blockers.append(
+                "subgroup_worst_value=%s < subgroup_overall_value=%s on a privacy_risk "
+                "metric: the worst subgroup cannot be better than the pooled set, so the "
+                "two numbers were not computed on the same metric/denominator" % (wv_raw, pool_raw)
+            )
+        elif direction == "utility" and wv > pool:
+            blockers.append(
+                "subgroup_worst_value=%s > subgroup_overall_value=%s on a utility metric: "
+                "the worst subgroup cannot be better than the pooled set, so the two "
+                "numbers were not computed on the same metric/denominator" % (wv_raw, pool_raw)
+            )
+        elif wv == pool:
+            warnings.append(
+                "subgroup_worst_value equals subgroup_overall_value: the worst subgroup is "
+                "indistinguishable from the pooled set, check that the subgroup is non-empty "
+                "and actually stratified"
+            )
+
     if dp_claimed:
         sg_raw = kv.get("dp_subgroup_relative_error")
         ov_raw = kv.get("dp_overall_relative_error")
@@ -395,6 +480,18 @@ def eval_subgroup(kv, lvl, dp_claimed):
             )
         elif not NUM.search(ov_raw):
             warnings.append("dp_overall_relative_error=%r carries no number" % ov_raw)
+
+        # v0.7.1: absolute noise, thin denominator -> the subgroup's relative
+        # error cannot be smaller than the pooled one. Arithmetic, no threshold.
+        sg_v = _as_pct(sg_raw) if not is_blank(sg_raw) else None
+        ov_v = _as_pct(ov_raw) if not is_blank(ov_raw) else None
+        if sg_v is not None and ov_v is not None and sg_v < ov_v:
+            blockers.append(
+                "dp_subgroup_relative_error=%s < dp_overall_relative_error=%s: noise is "
+                "added in absolute terms, so a thinner subgroup's relative error grows like "
+                "1/count and cannot fall below the pooled one; the two were not computed on "
+                "comparable denominators" % (sg_raw, ov_raw)
+            )
 
     return blockers, warnings
 
@@ -830,6 +927,77 @@ def self_test():
     kv = _base_kv(); kv["dp_epsilon"] = "1.0"
     v, b, w = evaluate(kv, privacy_v2=False)
     check("--no-privacy-v2 warns ignored fields", any("ignored" in x for x in w))
+
+    # 12d pooled vs worst-subgroup consistency (v0.7.1)
+    check("_as_pct 52% == 0.52", _as_pct("52%") == 0.52)
+    check("_as_pct 0.52 == 0.52", _as_pct("0.52") == 0.52)
+    check("_as_pct abc invalid", _as_pct("abc") is None)
+
+    v, b, w = evaluate(_base_kv())
+    check("no *_value pair -> consistency warning only",
+          v == "accepted" and any("consistency not evaluated" in x for x in w))
+
+    kv = _base_kv(); kv["subgroup_worst_value"] = "0.52"; kv["subgroup_overall_value"] = "0.48"
+    v, b, w = evaluate(kv)
+    check("privacy_risk worst > pooled accepted",
+          v == "accepted" and not any("cannot be better" in x for x in b))
+
+    kv = _base_kv(); kv["subgroup_worst_value"] = "0.40"; kv["subgroup_overall_value"] = "0.48"
+    v, b, w = evaluate(kv)
+    check("privacy_risk worst < pooled -> rejected",
+          v == "rejected" and any("cannot be better" in x for x in b))
+
+    kv = _base_kv()
+    kv["subgroup_metric_direction"] = "utility"; kv["subgroup_aggregation"] = "min"
+    kv["subgroup_worst_value"] = "0.71"; kv["subgroup_overall_value"] = "0.80"
+    v, b, w = evaluate(kv)
+    check("utility worst < pooled accepted",
+          v == "accepted" and not any("cannot be better" in x for x in b))
+
+    kv = _base_kv()
+    kv["subgroup_metric_direction"] = "utility"; kv["subgroup_aggregation"] = "min"
+    kv["subgroup_worst_value"] = "0.91"; kv["subgroup_overall_value"] = "0.80"
+    v, b, w = evaluate(kv)
+    check("utility worst > pooled -> rejected",
+          v == "rejected" and any("cannot be better" in x for x in b))
+
+    kv = _base_kv(); kv["subgroup_overall_value"] = "0.48"
+    v, b, w = evaluate(kv)
+    check("overall without worst -> incomplete warning",
+          v == "accepted" and any("pair is incomplete" in x for x in w))
+
+    kv = _base_kv(); kv["subgroup_worst_value"] = "0.52"
+    v, b, w = evaluate(kv)
+    check("worst without overall -> cannot-check warning",
+          v == "accepted" and any("without subgroup_overall_value" in x for x in w))
+
+    kv = _base_kv(); kv["subgroup_worst_value"] = "0.48"; kv["subgroup_overall_value"] = "0.48"
+    v, b, w = evaluate(kv)
+    check("worst == pooled -> indistinguishable warning",
+          v == "accepted" and any("indistinguishable" in x for x in w))
+
+    kv = _base_kv(); kv["subgroup_worst_value"] = "52%"; kv["subgroup_overall_value"] = "0.48"
+    v, b, w = evaluate(kv)
+    check("percent and plain share one scale", v == "accepted")
+
+    kv = _base_kv(); kv["subgroup_worst_value"] = "0.52"; kv["subgroup_overall_value"] = "总体"
+    v, b, w = evaluate(kv)
+    check("non-numeric overall -> warning not blocker",
+          v == "accepted" and any("not numeric" in x for x in w))
+
+    kv = _base_kv(); kv["validation_privacy"] = dp_text2
+    kv["dp_epsilon"] = "2.0"; kv["dp_delta"] = "1e-5"
+    kv["dp_subgroup_relative_error"] = "0.8%"; kv["dp_overall_relative_error"] = "1.2%"
+    v, b, w = evaluate(kv)
+    check("DP subgroup error below pooled -> rejected",
+          v == "rejected" and any("cannot fall below" in x for x in b))
+
+    kv = _base_kv(); kv["validation_privacy"] = dp_text2
+    kv["dp_epsilon"] = "2.0"; kv["dp_delta"] = "1e-5"
+    kv["dp_subgroup_relative_error"] = "8.4%"; kv["dp_overall_relative_error"] = "1.2%"
+    v, b, w = evaluate(kv)
+    check("DP subgroup error above pooled not flagged",
+          not any("cannot fall below" in x for x in b))
 
     # 14 declared admission overridden
     kv = _base_kv(); kv["admission"] = "accepted"
