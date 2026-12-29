@@ -24,13 +24,37 @@ differential-privacy budget, so a DP claim could be made with no epsilon.
 
 Backward compatibility is intentionally broken for privacy only; pass
 --no-privacy-v2 to restore the v0.4.x judgement.
+
+v0.7.0 (2026-12-28) -- subgroup stratification.
+Rationale: every v0.5.0/v0.6.0 privacy rule reads a pooled number. Two mechanisms
+say a pooled number cannot stand for a thin subgroup:
+
+  1. Differential privacy distorts subgroups unequally. Comparing US census data
+     with and without DP treatment, the distortion differs across ethnic groups
+     (Santos-Lozada et al.): the pooled error is not the group error.
+  2. Noise is injected in absolute terms while a subgroup is a small count, so
+     the relative error on a thin subgroup grows like 1/count. This is arithmetic,
+     not an empirical finding -- a pooled relative error cannot bound a subgroup's.
+  3. Rare attribute combinations are themselves quasi-identifiers (residual QIDs:
+     age x postcode x visit date x rare disease). The rarer the subgroup, the
+     closer a synthetic row sits to one real person, so leakage concentrates
+     where the count is small.
+
+  - subgroup_scope       : declared|none; none needs a reason
+  - subgroup_definition  : naming the grouping dimension is mandatory
+  - subgroup_aggregation : min|max; mean is rejected (it averages the leak away)
+  - subgroup_worst_case  : worst subgroup with a number, not a list of good ones
+  - dp_*_relative_error  : with a DP claim, the subgroup error must be reported
+                           separately from the pooled one
+
+Pass --no-subgroup to drop these and fall back to v0.6.0.
 """
 import argparse
 import json
 import re
 import sys
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 REQUIRED = [
     "purpose_gap", "gap_type",
@@ -85,6 +109,14 @@ ATTACK_METRIC = re.compile(
 AUC_ONLY = re.compile(r"\bauc\b|\broc\s*auc\b|曲线下面积", re.IGNORECASE)
 
 PRIVACY_DISTANCE_METRICS = {"dcr", "privet", "z_u", "none"}
+
+# --- v0.7.0 subgroup stratification ---------------------------------------
+SUBGROUP_SCOPES = {"declared", "none"}
+SUBGROUP_AGG = {"min", "max", "mean"}
+SUBGROUP_DIRECTIONS = {"privacy_risk", "utility"}
+# The conservative end depends on what the metric means: for a risk metric the
+# worst subgroup is the highest one, for a utility metric it is the lowest.
+CONSERVATIVE_AGG = {"privacy_risk": "max", "utility": "min"}
 
 NUM = re.compile(r"\d")
 
@@ -202,9 +234,11 @@ def eval_privacy(kv):
         )
 
     # --- v0.6.0 distance metric -------------------------------------------
-    dm_raw = kv.get("privacy_distance_metric")
-    dm = (dm_raw or "").strip().lower()
-    if is_blank(dm_raw):
+    # NB: "none" is a legal enum value here, not a placeholder, so the blank test
+    # must be "empty string" and not is_blank() -- is_blank() lists "none".
+    dm_raw = (kv.get("privacy_distance_metric") or "").strip()
+    dm = dm_raw.lower()
+    if not dm_raw:
         if lvl == "sample_level":
             blockers.append(
                 "sample_level claim requires privacy_distance_metric (dcr|privet|z_u)"
@@ -258,7 +292,114 @@ def eval_privacy(kv):
     return blockers, warnings
 
 
-def evaluate(kv, privacy_v2=True):
+def eval_subgroup(kv, lvl, dp_claimed):
+    """v0.7.0 subgroup rules. Returns (blockers, warnings).
+
+    A pooled privacy number is a statement about the whole set. It is compatible
+    with one thin subgroup leaking completely, and thin subgroups are exactly
+    where both DP distortion and quasi-identifier uniqueness concentrate.
+    """
+    blockers, warnings = [], []
+    claims_evidence = lvl in ("sample_level", "distribution_level")
+
+    # Same trap as privacy_distance_metric: "none" is a legal enum value.
+    scope_raw = (kv.get("subgroup_scope") or "").strip()
+    scope = scope_raw.lower()
+
+    if not scope_raw:
+        msg = ("subgroup_scope missing: declare declared|none. A pooled privacy number "
+               "cannot show that thin subgroups are not the leak")
+        (blockers if claims_evidence else warnings).append(msg)
+        scope = "none"
+    elif scope not in SUBGROUP_SCOPES:
+        blockers.append(
+            "subgroup_scope=%r not in enum %s"
+            % (scope_raw, "/".join(sorted(SUBGROUP_SCOPES)))
+        )
+        return blockers, warnings
+
+    if scope == "none":
+        if is_blank(kv.get("subgroup_none_reason")):
+            msg = ("subgroup_scope=none requires subgroup_none_reason: state why the data "
+                   "has no high-value subgroup")
+            (blockers if claims_evidence else warnings).append(msg)
+        return blockers, warnings
+
+    # scope == declared
+    demo = (kv.get("subgroup_definition") or "").strip()
+    if is_blank(demo) or len(demo) < 4:
+        blockers.append(
+            "subgroup_scope=declared requires subgroup_definition naming the grouping "
+            "dimension (e.g. population share, rare-attribute combination, region)"
+        )
+
+    agg_raw = kv.get("subgroup_aggregation")
+    agg = (agg_raw or "").strip().lower()
+    dir_raw = kv.get("subgroup_metric_direction")
+    direction = (dir_raw or "").strip().lower()
+
+    if is_blank(agg_raw):
+        blockers.append("subgroup_scope=declared requires subgroup_aggregation (min|max)")
+    elif agg not in SUBGROUP_AGG:
+        blockers.append(
+            "subgroup_aggregation=%r not in enum %s"
+            % (agg_raw, "/".join(sorted(SUBGROUP_AGG)))
+        )
+    elif agg == "mean":
+        blockers.append(
+            "subgroup_aggregation=mean hides the leak: report the worst subgroup, not the average"
+        )
+    else:
+        if is_blank(dir_raw):
+            blockers.append(
+                "subgroup_aggregation=%s requires subgroup_metric_direction "
+                "(privacy_risk|utility): the conservative end differs by metric meaning" % agg
+            )
+        elif direction not in SUBGROUP_DIRECTIONS:
+            blockers.append(
+                "subgroup_metric_direction=%r not in enum %s"
+                % (dir_raw, "/".join(sorted(SUBGROUP_DIRECTIONS)))
+            )
+        else:
+            want = CONSERVATIVE_AGG[direction]
+            if agg != want:
+                blockers.append(
+                    "subgroup_metric_direction=%s aggregated with %s; the conservative "
+                    "bound is %s" % (direction, agg, want)
+                )
+
+    wc = (kv.get("subgroup_worst_case") or "").strip()
+    if is_blank(wc):
+        blockers.append(
+            "subgroup_worst_case missing: name the worst subgroup and its number "
+            "(listing only good subgroups is not a subgroup report)"
+        )
+    elif not NUM.search(wc):
+        blockers.append("subgroup_worst_case=%r carries no number" % wc)
+
+    if dp_claimed:
+        sg_raw = kv.get("dp_subgroup_relative_error")
+        ov_raw = kv.get("dp_overall_relative_error")
+        if is_blank(sg_raw):
+            blockers.append(
+                "DP claimed with a subgroup report but dp_subgroup_relative_error missing: "
+                "noise is added in absolute terms, so a thin subgroup's relative error "
+                "scales like 1/count and is bounded by nothing in dp_epsilon"
+            )
+        elif not NUM.search(sg_raw):
+            blockers.append("dp_subgroup_relative_error=%r carries no number" % sg_raw)
+        if is_blank(ov_raw):
+            warnings.append(
+                "dp_overall_relative_error missing: the subgroup error cannot be read "
+                "against a pooled baseline"
+            )
+        elif not NUM.search(ov_raw):
+            warnings.append("dp_overall_relative_error=%r carries no number" % ov_raw)
+
+    return blockers, warnings
+
+
+def evaluate(kv, privacy_v2=True, subgroup=True):
     blockers, warnings = [], []
 
     missing = [k for k in REQUIRED if k not in kv or is_blank(kv.get(k))]
@@ -290,6 +431,15 @@ def evaluate(kv, privacy_v2=True):
         lvl = (kv.get("sample_level_privacy") or "").strip()
         if no_v2_should_warn(kv, lvl):
             warnings.append("privacy v2 fields present but ignored (--no-privacy-v2)")
+
+    if subgroup:
+        lvl_now = (kv.get("sample_level_privacy") or "").strip().lower()
+        dp_now = bool(DP_CLAIM.search(kv.get("validation_privacy") or ""))
+        sb, sw = eval_subgroup(kv, lvl_now, dp_now)
+        blockers.extend(sb)
+        warnings.extend(sw)
+    elif ("subgroup_scope" in kv) or ("subgroup_worst_case" in kv):
+        warnings.append("subgroup fields present but ignored (--no-subgroup)")
 
     train = (kv.get("ratio_train") or "").strip()
     tv = _as_float(train.rstrip("%")) if not is_blank(train) else None
@@ -357,6 +507,11 @@ def _base_kv():
         "privacy_attack_tpr": "0.48",
         "privacy_nonmember_independent": "true",
         "privacy_distance_metric": "privet",
+        "subgroup_scope": "declared",
+        "subgroup_definition": "按属性稀有度三分位 x 地理区域交叉分成 9 组",
+        "subgroup_metric_direction": "privacy_risk",
+        "subgroup_aggregation": "max",
+        "subgroup_worst_case": "稀有度最高组 TPR=0.52（总体 0.48）",
     }
     return kv
 
@@ -458,6 +613,7 @@ def self_test():
 
     kv = _base_kv(); kv["validation_privacy"] = dp_text
     kv["dp_epsilon"] = "2.0"; kv["dp_delta"] = "1e-5"
+    kv["dp_subgroup_relative_error"] = "8.4%"; kv["dp_overall_relative_error"] = "1.2%"
     v, b, w = evaluate(kv)
     check("DP with (epsilon, delta) accepted", v == "accepted")
 
@@ -473,6 +629,7 @@ def self_test():
 
     kv = _base_kv(); kv["validation_privacy"] = "DP guarantee"
     kv["dp_epsilon"] = "12"; kv["dp_delta"] = "1e-5"
+    kv["dp_subgroup_relative_error"] = "8.4%"; kv["dp_overall_relative_error"] = "1.2%"
     v, b, w = evaluate(kv)
     check("dp_epsilon=12 -> warning weak", v == "accepted" and any("weak" in x for x in w))
 
@@ -553,6 +710,11 @@ def self_test():
     kv["sample_level_privacy"] = "sample_level"
     v, b, w = evaluate(kv)
     check("distance metric none at sample_level -> rejected", v == "rejected")
+    # regression: "none" is an enum value, so is_blank() must not swallow it and
+    # emit the "metric missing" message instead of "carries no evidence"
+    check("distance metric none reports no-evidence, not missing",
+          any("no sample-level evidence" in x for x in b)
+          and not any("requires privacy_distance_metric" in x for x in b))
 
     # 12b DP keyword boundaries (regression: "steps=100" once matched "eps\b")
     check("DP regex: steps=100 not DP", not DP_CLAIM.search("steps=100"))
@@ -569,6 +731,101 @@ def self_test():
     kv = _base_kv(); kv["validation_privacy"] = "unknown"
     v, b, w = evaluate(kv, privacy_v2=False)
     check("--no-privacy-v2 restores v0.4.x accept", v == "accepted")
+
+    # 12c subgroup stratification (v0.7.0)
+    check("base has subgroup block", evaluate(_base_kv())[0] == "accepted")
+
+    kv = _base_kv(); kv.pop("subgroup_scope")
+    v, b, w = evaluate(kv)
+    check("missing subgroup_scope at distribution_level -> rejected",
+          v == "rejected" and any("subgroup_scope missing" in x for x in b))
+
+    kv = _base_kv(); kv.pop("subgroup_scope"); kv["sample_level_privacy"] = "not_claimed"
+    v, b, w = evaluate(kv)
+    check("missing subgroup_scope without evidence claim -> warning only",
+          v == "accepted" and any("subgroup_scope missing" in x for x in w))
+
+    kv = _base_kv(); kv["subgroup_scope"] = "both"
+    v, b, w = evaluate(kv)
+    check("bad subgroup_scope enum -> rejected", v == "rejected")
+
+    kv = _base_kv(); kv["subgroup_scope"] = "none"
+    v, b, w = evaluate(kv)
+    check("subgroup_scope=none without reason -> rejected",
+          v == "rejected" and any("subgroup_none_reason" in x for x in b))
+
+    kv = _base_kv(); kv["subgroup_scope"] = "none"
+    kv["subgroup_none_reason"] = "本批数据全部来自同一条产线同一工况，无稀薄子群"
+    v, b, w = evaluate(kv)
+    check("subgroup_scope=none with reason accepted", v == "accepted")
+
+    kv = _base_kv(); kv.pop("subgroup_definition")
+    v, b, w = evaluate(kv)
+    check("declared without subgroup_definition -> rejected",
+          v == "rejected" and any("subgroup_definition" in x for x in b))
+
+    kv = _base_kv(); kv["subgroup_aggregation"] = "mean"
+    v, b, w = evaluate(kv)
+    check("subgroup_aggregation=mean -> rejected",
+          v == "rejected" and any("worst subgroup" in x for x in b))
+
+    kv = _base_kv(); kv["subgroup_metric_direction"] = "utility"
+    v, b, w = evaluate(kv)
+    check("utility metric aggregated with max -> rejected",
+          v == "rejected" and any("conservative" in x for x in b))
+
+    kv = _base_kv(); kv["subgroup_metric_direction"] = "utility"
+    kv["subgroup_aggregation"] = "min"
+    v, b, w = evaluate(kv)
+    check("utility metric aggregated with min accepted", v == "accepted")
+
+    kv = _base_kv(); kv.pop("subgroup_metric_direction")
+    v, b, w = evaluate(kv)
+    check("aggregation without direction -> rejected",
+          v == "rejected" and any("subgroup_metric_direction" in x for x in b))
+
+    kv = _base_kv(); kv["subgroup_metric_direction"] = "goodness"
+    v, b, w = evaluate(kv)
+    check("bad direction enum -> rejected", v == "rejected")
+
+    kv = _base_kv(); kv.pop("subgroup_worst_case")
+    v, b, w = evaluate(kv)
+    check("missing subgroup_worst_case -> rejected",
+          v == "rejected" and any("subgroup_worst_case" in x for x in b))
+
+    kv = _base_kv(); kv["subgroup_worst_case"] = "稀有度最高组表现尚可"
+    v, b, w = evaluate(kv)
+    check("worst_case without number -> rejected",
+          v == "rejected" and any("no number" in x for x in b))
+
+    dp_text2 = "采用差分隐私生成，epsilon=2.0"
+    kv = _base_kv(); kv["validation_privacy"] = dp_text2
+    kv["dp_epsilon"] = "2.0"; kv["dp_delta"] = "1e-5"
+    v, b, w = evaluate(kv)
+    check("DP with subgroup report w/o dp_subgroup_relative_error -> rejected",
+          v == "rejected" and any("dp_subgroup_relative_error" in x for x in b))
+
+    kv = _base_kv(); kv["validation_privacy"] = dp_text2
+    kv["dp_epsilon"] = "2.0"; kv["dp_delta"] = "1e-5"
+    kv["dp_subgroup_relative_error"] = "8.4%"; kv["dp_overall_relative_error"] = "1.2%"
+    v, b, w = evaluate(kv)
+    check("DP with pooled and subgroup relative error accepted",
+          v == "accepted" and not any("relative_error" in x for x in b))
+
+    kv = _base_kv(); kv["validation_privacy"] = dp_text2
+    kv["dp_epsilon"] = "2.0"; kv["dp_delta"] = "1e-5"
+    kv["dp_subgroup_relative_error"] = "8.4%"
+    v, b, w = evaluate(kv)
+    check("missing pooled relative error -> warning not blocker",
+          v == "accepted" and any("dp_overall_relative_error" in x for x in w))
+
+    v, b, w = evaluate(_base_kv(), subgroup=False)
+    check("--no-subgroup restores v0.6.0 accept", v == "accepted")
+
+    kv = _base_kv(); kv["subgroup_aggregation"] = "mean"
+    v, b, w = evaluate(kv, subgroup=False)
+    check("--no-subgroup ignores mean -> accepted",
+          v == "accepted" and any("--no-subgroup" in x for x in w))
 
     kv = _base_kv(); kv["dp_epsilon"] = "1.0"
     v, b, w = evaluate(kv, privacy_v2=False)
@@ -630,6 +887,8 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--no-privacy-v2", action="store_true",
                     help="restore v0.4.x privacy judgement (non-empty check only)")
+    ap.add_argument("--no-subgroup", action="store_true",
+                    help="drop v0.7.0 subgroup rules (fall back to v0.6.0)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--version", action="store_true")
     args = ap.parse_args(argv)
@@ -651,7 +910,8 @@ def main(argv=None):
         sys.stderr.write("cannot read %s: %s\n" % (args.input, e))
         return 3
 
-    verdict, blockers, warnings = evaluate(kv, privacy_v2=not args.no_privacy_v2)
+    verdict, blockers, warnings = evaluate(kv, privacy_v2=not args.no_privacy_v2,
+                                           subgroup=not args.no_subgroup)
     out = {"protocol": "DATA-003", "version": VERSION, "input": args.input,
            "verdict": verdict, "blockers": blockers, "warnings": warnings}
     if args.json:
