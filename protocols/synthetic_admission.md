@@ -1,6 +1,6 @@
 # DATA-003 合成数据准入
 
-**状态**：已启用　**协议 ID**：`DATA-003`　**版本**：v0.6.0（2026-12-28，隐私工作点与距离指标落地；v0.5.0 同日为分级+DP 预算，v0.4.0 为 2026-12-26 初版）
+**状态**：已启用　**协议 ID**：`DATA-003`　**版本**：v0.7.0（2026-12-28，子群分层落地；v0.6.0 同日为隐私工作点与距离指标，v0.5.0 同日为分级+DP 预算，v0.4.0 为 2026-12-26 初版）
 **关系**：本协议是 `docs/数据纪律.md` 在"合成数据"分支上的补全。现有文档管"污染怎么查"，本协议管"合成数据能不能进"。
 
 ## 1 默认假设
@@ -77,6 +77,33 @@ DP 参数不是免检金牌：它需要经验验证。(ε,δ) 应配成员推断
 
 `dp_epsilon` 为条件必填而非全局必填：没有采用差分隐私的数据集不应被逼填一个假数字。既有 25 个必填字段中没有任何 DP 参数，`validation_privacy` 也只是非空判定，因此 `dp_epsilon` / `sample_level_privacy` 不是重复字段，而是缺失判定。
 
+### 2.5 子群分层（v0.7.0）
+
+§2.1–§2.4 管的都是**汇总数字**。汇总数字有一个结构性缺陷：它同时成立于"整批合格"和"某个稀薄子群彻底泄漏"这两种情况。三条机制说明稀薄子群是风险集中的地方：
+
+1. **DP 的失真在子群间不均匀。** 同一 ε 下比较引入与不引入 DP 的普查数据，不同族裔群体的失真程度不同（Santos-Lozada 等，基于 2000/2010 美国普查各郡族裔人口）。汇总误差不是分组误差。
+2. **噪声按绝对量注入，子群是小计数。** 相对误差随 1/计数增长。这一条是算术，不是实验结论：汇总相对误差无法给子群相对误差定上界。因此"总体相对误差 1%"与"最稀薄子群相对误差 8%"可以同时为真。
+3. **稀有属性组合本身即准标识符。** 年龄 × 邮编 × 就诊时间 × 罕见疾病这类残留准标识符足以重识别（OWASP 生成式 AI 数据风险清单 DSGAI10 同此口径）。子群越稀薄，合成样本离某个真实个体越近。
+
+因此：
+
+| 字段 | 作用 |
+|---|---|
+| `subgroup_scope` | `declared` / `none`，必填 |
+| `subgroup_definition` | 分组维度必须写出来 |
+| `subgroup_metric_direction` | `privacy_risk` / `utility` |
+| `subgroup_aggregation` | `max` / `min`，`mean` 不接受 |
+| `subgroup_worst_case` | 最差子群名称 + 数字 |
+| `dp_overall_relative_error` / `dp_subgroup_relative_error` | DP 下汇总与子群误差分开报 |
+
+三条取向值得说明：
+
+- **`mean` 一律 rejected，不是 warning。** 对风险型指标，平均会把一个子群的彻底泄漏摊薄成"总体可接受"；对效用型指标，平均会把最差子群遮住。两端都不能用平均聚合。
+- **保守端随指标方向变。** 风险型指标的保守端是 `max`（最差子群风险最高），效用型是 `min`（最差子群效用最低）。只给 `aggregation` 不问 `direction` 无法判断是否保守，因此两者必须同时给。
+- **不设子群最小计数阈值。** 设阈值需要一个"多小的子群必须单独报"的经验线，目前没有真实准入案例可标定。协议只要求"必须分层、必须报最差一端"，把阈值留给领域判断并记录在案。
+
+`subgroup_scope=none` 是允许的，但必须写 `subgroup_none_reason`（例如全部样本来自同一产线同一工况，不存在稀薄子群）。写不出理由就是没做分层。
+
 ## 3 消融方案（必须预登记）
 
 1. 固定真实训练集
@@ -111,6 +138,10 @@ DP 参数不是免检金牌：它需要经验验证。(ε,δ) 应配成员推断
 - （v0.6.0）`sample_level` 且 `privacy_nonmember_independent` 非 `true` → `rejected`
 - （v0.6.0）`sample_level` 缺 `privacy_distance_metric` 或填 `none` → `rejected`
 - （v0.6.0）`privacy_distance_metric=dcr` 且无工作点 → `sample_level` rejected / 其余 warning
+- （v0.7.0）主张隐私证据（`sample_level` / `distribution_level`）却缺 `subgroup_scope`，或 `subgroup_scope=none` 无理由 → `rejected`
+- （v0.7.0）`subgroup_scope=declared` 缺 `subgroup_definition`、缺 `subgroup_aggregation`、`subgroup_aggregation=mean`、缺 `subgroup_worst_case` 或 `subgroup_worst_case` 无数字 → `rejected`
+- （v0.7.0）`subgroup_aggregation` 与 `subgroup_metric_direction` 不匹配保守端（风险型非 `max`、效用型非 `min`）→ `rejected`
+- （v0.7.0）声称 DP 且已分层但缺 `dp_subgroup_relative_error` → `rejected`；缺 `dp_overall_relative_error` → warning
 - `admission` 字段为填表人自述，与机器判定不一致时以机器判定为准并给 warning
 
 ## 7 用法
@@ -127,6 +158,10 @@ python tools/admission_check.py --self-test
 
 v0.5.0 对隐私判定**有意不向后兼容**：v0.4.x 下能通过的"`validation_privacy=unknown`"现在会 rejected。需要按旧口径复核历史表时用 `--no-privacy-v2`，该开关只回退隐私四项判定，其余规则不变。
 
+v0.7.0 的子群规则同样不向后兼容：既有准入表没有子群字段会被 rejected。按 v0.6.0 口径复核时用 `--no-subgroup`（可回退到 v0.6.0 级别）。
+
+已知取舍：`none` 在 `privacy_distance_metric` 与 `subgroup_scope` 中都是合法枚举值，而 `is_blank()` 把 `none` 当作占位符。v0.6.0 曾因此把 `privacy_distance_metric=none` 误报成"字段缺失"（结论 rejected 相同，但错误信息误导），v0.7.0 一并修正为按空串判定。
+
 ## 8 已知缺口
 
 - 隐私定量指标仍不唯一，但**已从"随便报一个"收紧为"必须报工作点"**：AUC 单报不再成立，`sample_level` 必须有工作点、距离指标与独立非成员集。仍未指定唯一指标——选唯一指标需要跨数据集基准，目前没有，所以协议要求的是组合而非替代。
@@ -134,3 +169,6 @@ v0.5.0 对隐私判定**有意不向后兼容**：v0.4.x 下能通过的"`valida
 - 五类验证的样本量要求未定，小样本下结论不稳定（本轮未解决：无真实准入表样本可用于标定 n 的阈值）。
 - DP 声明与 `validation_privacy` 文本的联动靠关键词匹配，存在表述识别不全的可能。已知误判方向是漏识别而非误识别，代价是少要一个字段而非多要。风险仍在：未识别出 DP 声明时 `dp_delta` 不会被要求。
 - 距离指标只校验"报了哪一种"，不校验数值合理性（如 `privet` 分数阈值、`z_u` 的 p 值）。判据需要先有真实分布的标定数据，目前没有。
+- 子群分层已从"待观察"落成结构性检查（v0.7.0），但仍有两个空白：一是**哪些子群算高价值**没有客观划线，协议只强制"必须声明分组维度并报最差一端"，具体分组由领域判断；二是**最小子群计数阈值**未定，"多小的子群必须单独报"缺标定数据。
+- 子群结果与总体结果的**一致性**未校验：协议不检查"最差子群指标劣于总体"是否成立，也不检查子群权重是否加总到 1。这两类一致性检查需要先固定指标口径与权重来源，目前口径随任务变，暂不做。
+- `mean` 被一律拒绝是取向而非定论：分位数报告（如报中位数子群）在某些数据上信息量高于最差值，但协议缺少区分手段。若将来出现只用均值即合理的场景，应新增显式字段而不是放开 `mean`。
